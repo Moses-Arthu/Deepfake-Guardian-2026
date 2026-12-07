@@ -1,0 +1,31 @@
+{
+  "accuracy": 0.7961019490254873,
+  "precision": 0.7857142857142857,
+  "recall": 0.814,
+  "f1_score": 0.7996070726915521,
+  "num_real": 1001,
+  "num_fake": 1000,
+  "cv_folds": 5,
+  "feature_names": [
+    "noise_sigma",
+    "noise_unevenness",
+    "spectral_peak",
+    "has_face",
+    "face_lbp_uniformity",
+    "face_dct_high_freq",
+    "face_dct_mid_freq",
+    "saturation_mean",
+    "saturation_std"
+  ],
+  "feature_importances": {
+    "noise_sigma": 0.2102970625765198,
+    "noise_unevenness": 0.23073297026385725,
+    "spectral_peak": 0.11117712024857014,
+    "has_face": 0.007861406007490562,
+    "face_lbp_uniformity": 0.03716800415324764,
+    "face_dct_high_freq": 0.0520365342693917,
+    "face_dct_mid_freq": 0.03501233935847863,
+    "saturation_mean": 0.19467486689465552,
+    "saturation_std": 0.12103969622778878
+  }
+}

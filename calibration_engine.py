@@ -74,16 +74,57 @@ def save_cached_features(cache):
         json.dump(cache, f, indent=2)
 
 
-def extract_dataset_features(videos, force_reextract=False):
+def label_from_path(path):
+    """Infer the label from a cached path like .../dataset/real/x.mp4 (0 = real, 1 = fake)."""
+    parts = [p.lower() for p in path.replace("\\", "/").split("/")]
+    for i, part in enumerate(parts[:-1]):
+        if part == "dataset" and parts[i + 1] in ("real", "fake"):
+            return 0 if parts[i + 1] == "real" else 1
+    return None
+
+
+def cached_baseline_videos(videos):
+    """
+    Cached feature entries whose video file is no longer on disk (e.g. the original
+    training set, which isn't shipped with the repo). Keeping them means newly
+    uploaded videos are added to the baseline instead of replacing it.
+    """
+    present = {v["path"] for v in videos}
+    baseline = []
+    for path, entry in load_cached_features().items():
+        if path in present or os.path.exists(path):
+            continue
+        label = label_from_path(path)
+        if label is None or "features" not in entry:
+            continue
+        baseline.append({
+            "path": path,
+            "label": label,
+            "name": os.path.basename(path.replace("\\", "/")) + " (cached)",
+            "class": "REAL" if label == 0 else "FAKE",
+            "features": entry["features"],
+        })
+    return baseline
+
+
+def extract_dataset_features(videos, force_reextract=False, progress_callback=None):
     """
     Extract features from all videos in the dataset.
     Uses caching to avoid re-processing videos that haven't changed.
     """
-    cache = load_cached_features() if not force_reextract else {}
+    cache = load_cached_features()
     all_features = []
     all_labels = []
 
     for i, video in enumerate(videos):
+        if progress_callback:
+            progress_callback(i / max(1, len(videos)), video["name"])
+
+        if "features" in video:  # cached baseline entry, file not on disk
+            all_features.append(features_to_vector(video["features"]))
+            all_labels.append(video["label"])
+            continue
+
         video_key = video["path"]
         video_mtime = str(os.path.getmtime(video["path"]))
 
@@ -178,17 +219,22 @@ def run_calibration(force_reextract=False, progress_callback=None):
     # Step 1: Scan
     print("\n[1/4] Scanning dataset...")
     videos = scan_dataset()
+    baseline = cached_baseline_videos(videos)
+    if baseline:
+        print(f"  Including {len(baseline)} cached baseline videos (files not on disk)")
+    videos = videos + baseline
     real_count = sum(1 for v in videos if v["label"] == 0)
     fake_count = sum(1 for v in videos if v["label"] == 1)
     print(f"  Found {len(videos)} videos: {real_count} REAL, {fake_count} FAKE")
 
-    if len(videos) < 4:
+    if real_count < 2 or fake_count < 2:
         print("ERROR: Need at least 4 videos (2 real + 2 fake) for training.")
         return None
 
     # Step 2: Extract features
     print("\n[2/4] Extracting forensic features from all videos...")
-    X, y, cache = extract_dataset_features(videos, force_reextract=force_reextract)
+    X, y, cache = extract_dataset_features(videos, force_reextract=force_reextract,
+                                           progress_callback=progress_callback)
     print(f"  Feature matrix shape: {X.shape}")
 
     # Step 3: Train
@@ -235,6 +281,7 @@ def run_calibration(force_reextract=False, progress_callback=None):
         json.dump(meta, f, indent=2)
 
     print(f"\n✅ Calibration complete! Model saved.")
+    metrics["num_real"], metrics["num_fake"] = real_count, fake_count
     return metrics
 
 

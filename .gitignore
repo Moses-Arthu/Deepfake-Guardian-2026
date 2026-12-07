@@ -2,3 +2,7 @@ venv/
 __pycache__/
 *.pyc
 temp_target*
+dataset/
+dataset_images/
+image_features_cache.json
+.streamlit/secrets.toml
