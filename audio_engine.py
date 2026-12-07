@@ -2,18 +2,17 @@ import cv2
 import mediapipe as mp
 import numpy as np
 import librosa
-from moviepy import VideoFileClip
+import imageio_ffmpeg
+import subprocess
 import os
 
 def extract_audio(video_path, audio_path="temp_audio.wav"):
+    """Writes the video's audio track to a WAV file. Returns False if there is no audio."""
     try:
-        clip = VideoFileClip(video_path)
-        if clip.audio:
-            clip.audio.write_audiofile(audio_path, logger=None)
-            clip.close()
-            return True
-        clip.close()
-        return False
+        cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-loglevel", "error",
+               "-i", video_path, "-vn", "-acodec", "pcm_s16le", audio_path]
+        result = subprocess.run(cmd, capture_output=True)
+        return result.returncode == 0 and os.path.exists(audio_path) and os.path.getsize(audio_path) > 44
     except Exception:
         return False
 

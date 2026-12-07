@@ -11,6 +11,7 @@ from audio_engine import process_video_audio_sync
 from report_generator import generate_report
 from classifier import predict_video, load_model
 from feature_extractor import FEATURE_NAMES
+from image_engine import analyze_image
 import yt_dlp
 
 def download_video_from_url(url, output_path, progress_bar):
@@ -88,7 +89,7 @@ st.markdown("""
 
 st.title("🛡️ Deepfake Guardian 2026")
 st.markdown("### Forensic Synthetic Media Analysis Framework")
-st.markdown("Upload a video to analyze using **ML-powered multi-signal forensic detection** with DCT frequency analysis, LBP texture analysis, optical flow, and biological markers.")
+st.markdown("Upload a video or image to analyze using **ML-powered multi-signal forensic detection** with DCT frequency analysis, LBP texture analysis, optical flow, and biological markers.")
 
 # --- Sidebar: Model Status & Calibration ---
 with st.sidebar:
@@ -148,9 +149,17 @@ with st.sidebar:
     - 👄 **Lip-Sync Analysis** — Phoneme-Viseme check
     - 🎵 **Audio Spectral** — MFCC/Centroid analysis
     """)
+    st.markdown("### 🖼️ Image Signals")
+    st.markdown("""
+    - 🏷️ **Provenance Metadata** — Generator fingerprints
+    - 📷 **Camera EXIF** — Capture device data
+    - 🌫️ **Sensor Noise** — Camera grain residual
+    - 📡 **Fourier Spectrum** — Upsampling artifacts
+    - 🧱 **Face Texture** — LBP + DCT on skin
+    """)
 
 # --- Main Upload Area ---
-tab1, tab2 = st.tabs(["📁 Upload File", "🔗 Video URL"])
+tab1, tab2, tab3 = st.tabs(["📁 Upload File", "🔗 Video URL", "🖼️ Image Analysis"])
 
 temp_path = "temp_target.mp4"
 video_name = ""
@@ -178,6 +187,80 @@ with tab2:
                 st.rerun()
             except Exception as e:
                 st.error(f"Failed to fetch video: {e}")
+
+with tab3:
+    uploaded_image = st.file_uploader("Upload Target Image (JPG, PNG, WEBP)", type=["jpg", "jpeg", "png", "webp"])
+    if uploaded_image is not None:
+        ext = os.path.splitext(uploaded_image.name)[1].lower() or ".png"
+        image_path = f"temp_target_image{ext}"
+        with open(image_path, "wb") as f:
+            f.write(uploaded_image.getvalue())  # raw bytes, so metadata is preserved
+        st.image(uploaded_image.getvalue(), caption=uploaded_image.name, width=360)
+
+        if st.button("🔍 RUN IMAGE ANALYSIS"):
+            img_bar = st.progress(0, text="Scanning image forensics — 0%")
+            def img_cb(p):
+                img_bar.progress(p, text=f"Scanning image forensics — {int(p*100)}%")
+
+            img_result = analyze_image(image_path, progress_callback=img_cb)
+            img_bar.progress(1.0, text="Image analysis complete!")
+
+            st.markdown("---")
+            st.markdown("## 🔎 Image Analysis Results")
+
+            pred = img_result["prediction"]
+            i_col1, i_col2, i_col3 = st.columns(3)
+            with i_col1:
+                st.metric("Prediction", pred)
+            with i_col2:
+                st.metric("Confidence", f"{img_result['confidence']*100:.1f}%")
+            with i_col3:
+                st.metric("Method", "Metadata" if img_result["method"] == "provenance_metadata" else "Forensic Heuristic")
+
+            p_col1, p_col2 = st.columns(2)
+            with p_col1:
+                st.markdown(f"**Authentic Probability:** {img_result['real_probability']*100:.1f}%")
+                st.progress(img_result["real_probability"])
+            with p_col2:
+                st.markdown(f"**Synthetic Probability:** {img_result['fake_probability']*100:.1f}%")
+                st.progress(img_result["fake_probability"])
+
+            if pred == "AUTHENTIC":
+                st.success("# ✅ LIKELY AUTHENTIC IMAGE ✅")
+            elif pred == "SYNTHETIC":
+                st.error("# 🚨 AI-GENERATED IMAGE DETECTED 🚨")
+            else:
+                st.warning("# ⚠️ INCONCLUSIVE ⚠️")
+                st.caption("The forensic signals are mixed. Without generator metadata, clean or re-compressed images are hard to call either way.")
+
+            st.markdown("### 📊 Forensic Signal Breakdown")
+            for s in sorted(img_result["signals"], key=lambda s: s["score"], reverse=True):
+                icon = "🔴" if s["score"] >= 0.7 else "🟡" if s["score"] >= 0.3 else "🟢"
+                st.markdown(f"""<div class="feature-card">
+                    <b>{icon} {s['name']}</b> — <code>{s['value']}</code><br>
+                    Suspicion: <b>{s['score']*100:.0f}%</b> | {s['detail']}
+                </div>""", unsafe_allow_html=True)
+
+            st.markdown("### 🔬 Forensic Views")
+            visuals = img_result["visuals"]
+            v1, v2 = st.columns(2)
+            with v1:
+                st.image(visuals["overlay"], caption="Detected face region", width="stretch")
+                st.image(visuals["spectrum"], caption="Fourier spectrum — bright isolated dots = upsampling artifacts", width="stretch")
+            with v2:
+                st.image(visuals["noise"], caption="Noise residual — real cameras show even grain", width="stretch")
+                st.image(visuals["ela"], caption="Error Level Analysis — edited regions stand out", width="stretch")
+
+            with st.expander("📋 Image Metadata"):
+                st.json(img_result["metadata"])
+
+            report = {k: v for k, v in img_result.items() if k != "visuals"}
+            st.download_button(
+                label="📄 Download Image Forensic Report (JSON)",
+                data=json.dumps(report, indent=2),
+                file_name="Deepfake_Guardian_Image_Report.json",
+                mime="application/json"
+            )
 
 if st.session_state.get('url_ready') and not ready_to_analyze:
     video_name = st.session_state.get('url_video_name', 'URL Video')
