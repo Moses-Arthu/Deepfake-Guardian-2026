@@ -191,8 +191,9 @@ def _face_texture(rgb):
     try:
         detector = _get_detector()
         result = detector.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb)))
-    except Exception:
-        return None
+    except Exception as e:
+        print(f"[image_engine] Face detector unavailable: {e}")
+        return {"error": str(e)}
     if not result.face_landmarks:
         return None
 
@@ -256,6 +257,9 @@ def analyze_image(image_path, progress_callback=None):
 
     # --- 4. Face texture ---
     face = _face_texture(rgb)
+    face_error = face.get("error") if face else None
+    if face_error:
+        face = None
     progress(0.85)
 
     # --- 5. ELA view ---
@@ -320,7 +324,7 @@ def analyze_image(image_path, progress_callback=None):
             d_score, d_detail = 0.0, "Facial frequency content looks normal."
         signals.append(_signal("Face DCT high-frequency", f"{hf:.4f}", d_score, 0.10, d_detail))
     else:
-        signals.append(_signal("Face analysis", "no face detected", 0.0, 0.0,
+        signals.append(_signal("Face analysis", "face detector unavailable" if face_error else "no face detected", 0.0, 0.0,
                                "Skin-texture checks skipped."))
 
     common_ai_sizes = {(512, 512), (768, 768), (1024, 1024), (2048, 2048), (1024, 1792), (1792, 1024),
