@@ -183,14 +183,19 @@ def error_level_map(img):
     resaved = Image.open(buf).convert("RGB")
     diff = np.abs(np.asarray(rgb, dtype=np.int16) - np.asarray(resaved, dtype=np.int16))
     scale = 255.0 / max(1, diff.max())
-    return np.clip(diff * scale, 0, 255).astype(np.uint8)
+    return np.clip(diff * scale, 0, 255).astype(np.uint8), float(diff.mean())
+
+
+_DETECTOR = None
 
 
 def _face_texture(rgb):
     """Run the face landmarker on the image; return LBP / DCT stats of the face crop."""
+    global _DETECTOR
     try:
-        detector = _get_detector()
-        result = detector.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb)))
+        if _DETECTOR is None:
+            _DETECTOR = _get_detector()
+        result = _DETECTOR.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(rgb)))
     except Exception as e:
         print(f"[image_engine] Face detector unavailable: {e}")
         return {"error": str(e)}
@@ -222,13 +227,112 @@ def _signal(name, value, score, weight, detail):
     return {"name": name, "value": value, "score": float(score), "weight": weight, "detail": detail}
 
 
-def analyze_image(image_path, progress_callback=None):
+# Ordered feature vector used by the trainable image model (image_calibration.py)
+IMAGE_FEATURE_NAMES = [
+    "ai_metadata",
+    "camera_exif_fields",
+    "noise_sigma",
+    "noise_unevenness",
+    "spectral_peak",
+    "has_face",
+    "face_lbp_uniformity",
+    "face_dct_high_freq",
+    "face_dct_mid_freq",
+    "saturation_mean",
+    "saturation_std",
+    "ela_mean",
+    "is_jpeg",
+    "size_multiple_of_64",
+    "common_ai_size",
+]
+
+# Features the trained model actually learns from: pixel evidence only.
+# File format, EXIF, ELA (depends on prior compression) and image size are left out
+# because training sets differ in those by source, which would teach the model
+# "where the file came from" instead of "how it was made". Metadata is still
+# checked separately and overrides the model when a generator signature is found.
+MODEL_FEATURE_NAMES = [
+    "noise_sigma",
+    "noise_unevenness",
+    "spectral_peak",
+    "has_face",
+    "face_lbp_uniformity",
+    "face_dct_high_freq",
+    "face_dct_mid_freq",
+    "saturation_mean",
+    "saturation_std",
+]
+
+IMAGE_MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "image_model.pkl")
+IMAGE_META_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "image_model_meta.json")
+
+
+def load_image_model():
+    """Load the admin-trained image model and its metadata, if one exists."""
+    import json
+    import joblib
+    if not os.path.exists(IMAGE_MODEL_PATH):
+        return None, None
+    try:
+        model = joblib.load(IMAGE_MODEL_PATH)
+        meta = None
+        if os.path.exists(IMAGE_META_PATH):
+            with open(IMAGE_META_PATH) as f:
+                meta = json.load(f)
+        return model, meta
+    except Exception as e:
+        print(f"Error loading image model: {e}")
+        return None, None
+
+
+def _as_standard_jpeg(rgb, quality=90):
+    """Re-encode pixels as a JPEG so the model sees every image the same way."""
+    import io
+    buf = io.BytesIO()
+    Image.fromarray(rgb).save(buf, "JPEG", quality=quality)
+    buf.seek(0)
+    return np.asarray(Image.open(buf).convert("RGB"))
+
+
+def _model_pixel_features(rgb):
+    """Pixel-only features (see MODEL_FEATURE_NAMES) computed on a JPEG-normalized image."""
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    noise_sigma, noise_cv, _ = estimate_noise(gray)
+    peak, _ = spectral_peaks(gray, is_jpeg=True)
+    face = _face_texture(rgb)
+    if face and "error" in face:
+        face = None
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    return {
+        "noise_sigma": noise_sigma,
+        "noise_unevenness": noise_cv,
+        "spectral_peak": peak,
+        "has_face": 1.0 if face else 0.0,
+        "face_lbp_uniformity": face["lbp_uniformity"] if face else 0.0,
+        "face_dct_high_freq": face["dct_high_freq_ratio"] if face else 0.0,
+        "face_dct_mid_freq": face["dct_mid_freq_ratio"] if face else 0.0,
+        "saturation_mean": float(hsv[..., 1].mean()),
+        "saturation_std": float(hsv[..., 1].std()),
+    }
+
+
+def image_features_to_vector(features):
+    return np.array([float(features.get(name, 0.0)) for name in MODEL_FEATURE_NAMES])
+
+
+def extract_image_features(image_path):
+    """Feature dict for training (no model applied)."""
+    return analyze_image(image_path, use_model=False)["features"]
+
+
+def analyze_image(image_path, progress_callback=None, use_model=True):
     """
     Analyze a still image for signs of AI generation.
 
     Returns a dict shaped like classifier.predict_video's result:
     prediction, confidence, fake_probability, real_probability, method,
-    plus 'signals' (per-check breakdown), 'metadata' and 'visuals'.
+    plus 'signals' (per-check breakdown), 'features', 'metadata' and 'visuals'.
+    Uses the admin-trained image model when one exists, else a weighted heuristic.
     """
     def progress(p):
         if progress_callback:
@@ -263,7 +367,8 @@ def analyze_image(image_path, progress_callback=None):
     progress(0.85)
 
     # --- 5. ELA view ---
-    ela_view = error_level_map(img)
+    ela_view, ela_mean = error_level_map(img)
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
     progress(0.95)
 
     signals = []
@@ -338,19 +443,58 @@ def analyze_image(image_path, progress_callback=None):
         z_score, z_detail = 0.0, "Size is not typical of generator output."
     signals.append(_signal("Image dimensions", f"{width}x{height}", z_score, 0.10, z_detail))
 
+    # Model features come from a standard-JPEG copy so training and analysis match
+    # regardless of the uploaded format (JPEG originals are used as-is).
+    if is_jpeg:
+        pixel_feats = {
+            "noise_sigma": noise_sigma,
+            "noise_unevenness": noise_cv,
+            "spectral_peak": peak_score,
+            "has_face": 1.0 if face else 0.0,
+            "face_lbp_uniformity": face["lbp_uniformity"] if face else 0.0,
+            "face_dct_high_freq": face["dct_high_freq_ratio"] if face else 0.0,
+            "face_dct_mid_freq": face["dct_mid_freq_ratio"] if face else 0.0,
+            "saturation_mean": float(hsv[..., 1].mean()),
+            "saturation_std": float(hsv[..., 1].std()),
+        }
+    else:
+        pixel_feats = _model_pixel_features(_as_standard_jpeg(rgb))
+
+    features = {
+        "ai_metadata": 1.0 if ai_hits else 0.0,
+        "camera_exif_fields": float(len(camera_fields)),
+        **pixel_feats,
+        "ela_mean": ela_mean,
+        "is_jpeg": 1.0 if is_jpeg else 0.0,
+        "size_multiple_of_64": 1.0 if (width % 64 == 0 and height % 64 == 0) else 0.0,
+        "common_ai_size": 1.0 if (width, height) in common_ai_sizes else 0.0,
+    }
+
+    model, model_meta = load_image_model() if use_model else (None, None)
+
     # --- Verdict ---
+    model_accuracy = 0.0
+    model_prob = None
+    total_w = sum(s["weight"] for s in signals)
+    heuristic_prob = sum(s["score"] * s["weight"] for s in signals) / total_w if total_w else 0.5
     if ai_hits:
         fake_prob = 0.97
         method = "provenance_metadata"
     else:
-        total_w = sum(s["weight"] for s in signals)
-        fake_prob = sum(s["score"] * s["weight"] for s in signals) / total_w if total_w else 0.5
-        method = "forensic_heuristic"
+        if model is not None:
+            # Blend: the trained model (~80% accurate) shouldn't overrule strong forensic evidence on its own
+            model_prob = float(model.predict_proba(image_features_to_vector(features).reshape(1, -1))[0][1])
+            fake_prob = 0.5 * model_prob + 0.5 * heuristic_prob
+            method = "ml_model"
+            model_accuracy = (model_meta or {}).get("accuracy", 0.0)
+        else:
+            fake_prob = heuristic_prob
+            method = "forensic_heuristic"
         # Strong periodic upsampling peaks are a specific tell on their own (unless a camera vouches for it)
         if peak_score > 2.0 and len(camera_fields) < 3:
             fake_prob = max(fake_prob, 0.6)
 
-    # Forensic signals without metadata are weak evidence, so leave a middle band
+    # Without metadata the evidence is probabilistic, so leave a middle band
     if fake_prob >= 0.55:
         prediction, confidence = "SYNTHETIC", fake_prob
     elif fake_prob <= 0.40:
@@ -371,7 +515,11 @@ def analyze_image(image_path, progress_callback=None):
         "fake_probability": float(fake_prob),
         "real_probability": float(1 - fake_prob),
         "method": method,
+        "model_accuracy": float(model_accuracy),
+        "model_probability": model_prob,
+        "heuristic_probability": float(heuristic_prob),
         "signals": signals,
+        "features": features,
         "metadata": {
             "format": fmt,
             "size": f"{width}x{height}",

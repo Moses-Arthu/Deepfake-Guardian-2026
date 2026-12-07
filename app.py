@@ -11,7 +11,7 @@ from audio_engine import process_video_audio_sync
 from report_generator import generate_report
 from classifier import predict_video, load_model
 from feature_extractor import FEATURE_NAMES
-from image_engine import analyze_image
+from image_engine import analyze_image, load_image_model
 import yt_dlp
 
 def download_video_from_url(url, output_path, progress_bar):
@@ -105,38 +105,18 @@ with st.sidebar:
         st.caption(f"F1 Score: {meta.get('f1_score', 0)*100:.1f}%")
     else:
         st.warning("⚠️ No trained model found. Using heuristic fallback.")
-        st.caption("Click 'Calibrate Model' to train on your dataset.")
+        st.caption("An admin can train one from the Admin panel.")
 
-    st.markdown("---")
+    img_model, img_meta = load_image_model()
+    if img_model is not None and img_meta is not None:
+        st.success(f"🖼️ Image Model Loaded — {img_meta.get('accuracy', 0)*100:.1f}% accuracy")
+        st.caption(f"Trained on {img_meta.get('num_real', '?')} real + {img_meta.get('num_fake', '?')} AI images")
+    else:
+        st.info("🖼️ Image model: not trained yet (using forensic heuristic)")
 
-    if st.button("🔬 CALIBRATE MODEL", use_container_width=True):
-        st.info("Starting calibration on dataset...")
-        with st.spinner("Extracting features and training model... This may take several minutes."):
-            try:
-                from calibration_engine import run_calibration
-                metrics = run_calibration(force_reextract=False)
-                if metrics:
-                    st.success(f"✅ Calibration complete! Accuracy: {metrics['accuracy']*100:.1f}%")
-                    st.metric("Precision", f"{metrics['precision']*100:.1f}%")
-                    st.metric("Recall", f"{metrics['recall']*100:.1f}%")
-                    st.balloons()
-                    st.rerun()
-                else:
-                    st.error("Calibration failed. Check dataset directory.")
-            except Exception as e:
-                st.error(f"Calibration error: {e}")
-
-    if st.button("🔄 FORCE RE-EXTRACT", use_container_width=True):
-        st.info("Re-extracting all features from scratch...")
-        with st.spinner("This will take longer as every video is reprocessed..."):
-            try:
-                from calibration_engine import run_calibration
-                metrics = run_calibration(force_reextract=True)
-                if metrics:
-                    st.success(f"✅ Done! Accuracy: {metrics['accuracy']*100:.1f}%")
-                    st.rerun()
-            except Exception as e:
-                st.error(f"Error: {e}")
+    if st.button("🔐 Admin", key="admin_toggle"):
+        st.session_state["admin_mode"] = True
+        st.rerun()
 
     st.markdown("---")
     st.markdown("### 📊 Detection Signals")
@@ -157,6 +137,12 @@ with st.sidebar:
     - 📡 **Fourier Spectrum** — Upsampling artifacts
     - 🧱 **Face Texture** — LBP + DCT on skin
     """)
+
+# --- Admin training panel (replaces the analysis view while open) ---
+if st.session_state.get("admin_mode"):
+    from admin_panel import render_admin_panel
+    render_admin_panel()
+    st.stop()
 
 # --- Main Upload Area ---
 tab1, tab2, tab3 = st.tabs(["📁 Upload File", "🔗 Video URL", "🖼️ Image Analysis"])
@@ -215,7 +201,13 @@ with tab3:
             with i_col2:
                 st.metric("Confidence", f"{img_result['confidence']*100:.1f}%")
             with i_col3:
-                st.metric("Method", "Metadata" if img_result["method"] == "provenance_metadata" else "Forensic Heuristic")
+                st.metric("Method", {"provenance_metadata": "Metadata", "ml_model": "Model + Forensics"}.get(
+                    img_result["method"], "Forensic Heuristic"))
+            if img_result.get("model_probability") is not None:
+                st.caption(f"Trained model: {img_result['model_probability']*100:.0f}% synthetic "
+                           f"(validation accuracy {img_result['model_accuracy']*100:.1f}%) · "
+                           f"Forensic checks: {img_result['heuristic_probability']*100:.0f}% synthetic · "
+                           f"final score averages both (strong spectrum artifacts can raise it).")
 
             p_col1, p_col2 = st.columns(2)
             with p_col1:
