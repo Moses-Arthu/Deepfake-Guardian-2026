@@ -20,7 +20,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_score, classification_report
 from sklearn.pipeline import Pipeline
 
-from feature_extractor import extract_features, features_to_vector, FEATURE_NAMES
+from feature_extractor import extract_features, features_to_vector, FEATURE_NAMES, FEATURE_VERSION
 
 # Paths
 DATASET_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dataset")
@@ -28,6 +28,20 @@ REAL_DIR = os.path.join(DATASET_DIR, "real")
 FAKE_DIR = os.path.join(DATASET_DIR, "fake")
 MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "trained_model.pkl")
 FEATURES_CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "features_cache.json")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _cache_key(path):
+    """Cache key: path relative to the project (e.g. dataset/real/x.mp4), so the committed
+    cache works on any machine and doesn't contain the local user's folders."""
+    full = os.path.abspath(path)
+    if os.path.normcase(full).startswith(os.path.normcase(BASE_DIR) + os.sep):
+        return os.path.relpath(full, BASE_DIR).replace("\\", "/")
+    return path
+
+
+def _key_exists(key):
+    return os.path.exists(key if os.path.isabs(key) else os.path.join(BASE_DIR, key))
 
 
 def scan_dataset():
@@ -89,14 +103,14 @@ def cached_baseline_videos(videos):
     training set, which isn't shipped with the repo). Keeping them means newly
     uploaded videos are added to the baseline instead of replacing it.
     """
-    present = {v["path"] for v in videos}
+    present = {_cache_key(v["path"]) for v in videos}
     baseline = []
     for path, entry in load_cached_features().items():
-        if path in present or os.path.exists(path):
+        if path in present or _key_exists(path):
             continue
         label = label_from_path(path)
-        if label is None or "features" not in entry:
-            continue
+        if label is None or not _has_current_features(entry):
+            continue  # unknown label, or extracted with an older feature set
         baseline.append({
             "path": path,
             "label": label,
@@ -107,53 +121,84 @@ def cached_baseline_videos(videos):
     return baseline
 
 
-def extract_dataset_features(videos, force_reextract=False, progress_callback=None):
+def _has_current_features(entry):
+    feats = entry.get("features") or {}
+    return feats.get("feature_version") == FEATURE_VERSION and all(name in feats for name in FEATURE_NAMES)
+
+
+def _extract_serializable(path):
+    """Worker: extract features for one video as JSON-safe values (runs in a separate process)."""
+    try:
+        features = extract_features(path)
+    except Exception as e:
+        return None, f"{type(e).__name__}: {e}"
+    out = {}
+    for k, v in features.items():
+        if isinstance(v, (np.floating, np.integer)):
+            out[k] = float(v)
+        elif isinstance(v, np.bool_):
+            out[k] = bool(v)
+        else:
+            out[k] = v
+    return out, None
+
+
+def extract_dataset_features(videos, force_reextract=False, progress_callback=None, workers=1):
     """
     Extract features from all videos in the dataset.
-    Uses caching to avoid re-processing videos that haven't changed.
+    Uses caching to avoid re-processing videos that haven't changed; with
+    workers > 1 new videos are processed in parallel processes.
     """
     cache = load_cached_features()
-    all_features = []
-    all_labels = []
+    todo = []
+    for video in videos:
+        if "features" in video:
+            continue  # cached baseline entry, file not on disk
+        mtime = str(os.path.getmtime(video["path"]))
+        entry = cache.get(_cache_key(video["path"]))
+        if force_reextract or not entry or entry.get("mtime") != mtime or not _has_current_features(entry):
+            todo.append((video, mtime))
+    print(f"  {len(videos) - len(todo)} cached, {len(todo)} to extract"
+          + (f" using {workers} processes" if workers > 1 and todo else ""))
 
-    for i, video in enumerate(videos):
-        if progress_callback:
-            progress_callback(i / max(1, len(videos)), video["name"])
+    def store(video, mtime, result):
+        features, error = result
+        if error:
+            print(f"  Skipping {video['name']}: {error}")
+            return
+        cache[_cache_key(video["path"])] = {"features": features, "mtime": mtime}
 
-        if "features" in video:  # cached baseline entry, file not on disk
-            all_features.append(features_to_vector(video["features"]))
-            all_labels.append(video["label"])
-            continue
-
-        video_key = video["path"]
-        video_mtime = str(os.path.getmtime(video["path"]))
-
-        # Check cache
-        if (video_key in cache and
-            cache[video_key].get("mtime") == video_mtime and
-            not force_reextract):
-            print(f"  [{i+1}/{len(videos)}] Using cached features for: {video['name']} ({video['class']})")
-            features = cache[video_key]["features"]
-        else:
-            print(f"  [{i+1}/{len(videos)}] Extracting features from: {video['name']} ({video['class']})")
-            features = extract_features(video["path"])
-            # Convert non-serializable types
-            serializable_features = {}
-            for k, v in features.items():
-                if isinstance(v, (np.floating, np.integer)):
-                    serializable_features[k] = float(v)
-                elif isinstance(v, np.bool_):
-                    serializable_features[k] = bool(v)
-                else:
-                    serializable_features[k] = v
-            features = serializable_features
-            cache[video_key] = {"features": features, "mtime": video_mtime}
+    done = len(videos) - len(todo)
+    if workers > 1 and todo:
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(_extract_serializable, v["path"]): (v, m) for v, m in todo}
+            for n, fut in enumerate(as_completed(futures), 1):
+                video, mtime = futures[fut]
+                store(video, mtime, fut.result())
+                if progress_callback:
+                    progress_callback((done + n) / len(videos), video["name"])
+                if n % 50 == 0:
+                    print(f"  extracted {n}/{len(todo)} new videos")
+                    save_cached_features(cache)
+    else:
+        for n, (video, mtime) in enumerate(todo, 1):
+            if progress_callback:
+                progress_callback((done + n - 1) / len(videos), video["name"])
+            print(f"  [{n}/{len(todo)}] Extracting features from: {video['name']} ({video['class']})")
+            store(video, mtime, _extract_serializable(video["path"]))
             save_cached_features(cache)
+    save_cached_features(cache)
 
-        feature_vector = features_to_vector(features)
-        all_features.append(feature_vector)
+    all_features, all_labels, used = [], [], []
+    for video in videos:
+        feats = video.get("features") or (cache.get(_cache_key(video["path"])) or {}).get("features")
+        if feats is None:
+            continue
+        all_features.append(features_to_vector(feats))
         all_labels.append(video["label"])
-
+        used.append(video)
+    videos[:] = used  # keep names aligned with rows for the per-video report
     return np.array(all_features), np.array(all_labels), cache
 
 
@@ -181,11 +226,15 @@ def train_model(X, y):
 
 def evaluate_model(pipeline, X, y):
     """
-    Evaluate using Leave-One-Out Cross-Validation (best for small datasets).
-    Each video is tested with a model trained on all other videos.
+    Evaluate with cross-validation: Leave-One-Out for small datasets (each video is
+    tested by a model trained on all the others), stratified 5-fold for large ones.
     """
-    loo = LeaveOneOut()
-    predictions = cross_val_predict(pipeline, X, y, cv=loo)
+    from sklearn.model_selection import StratifiedKFold
+    if len(y) <= 60:
+        cv = LeaveOneOut()
+    else:
+        cv = StratifiedKFold(n_splits=min(5, int(np.bincount(y).min())), shuffle=True, random_state=42)
+    predictions = cross_val_predict(pipeline, X, y, cv=cv)
 
     accuracy = accuracy_score(y, predictions)
     precision = precision_score(y, predictions, zero_division=0)
@@ -203,7 +252,7 @@ def evaluate_model(pipeline, X, y):
     }
 
 
-def run_calibration(force_reextract=False, progress_callback=None):
+def run_calibration(force_reextract=False, progress_callback=None, workers=1):
     """
     Full calibration pipeline:
     1. Scan dataset
@@ -234,8 +283,12 @@ def run_calibration(force_reextract=False, progress_callback=None):
     # Step 2: Extract features
     print("\n[2/4] Extracting forensic features from all videos...")
     X, y, cache = extract_dataset_features(videos, force_reextract=force_reextract,
-                                           progress_callback=progress_callback)
+                                           progress_callback=progress_callback, workers=workers)
     print(f"  Feature matrix shape: {X.shape}")
+    real_count, fake_count = int((y == 0).sum()), int((y == 1).sum())
+    if real_count < 2 or fake_count < 2:
+        print("ERROR: Not enough readable videos in each class.")
+        return None
 
     # Step 3: Train
     print("\n[3/4] Training Gradient Boosting classifier...")
@@ -255,10 +308,12 @@ def run_calibration(force_reextract=False, progress_callback=None):
     print(f"\n{metrics['report']}")
 
     # Print per-video results
-    print("\nPer-video predictions:")
+    print("\nPer-video predictions" + (" (misclassified only):" if len(videos) > 60 else ":"))
     for i, video in enumerate(videos):
         actual = "REAL" if y[i] == 0 else "FAKE"
         predicted = "REAL" if metrics["predictions"][i] == 0 else "FAKE"
+        if len(videos) > 60 and actual == predicted:
+            continue
         status = "✅" if actual == predicted else "❌"
         print(f"  {status} {video['name']}: actual={actual}, predicted={predicted}")
 
@@ -275,6 +330,8 @@ def run_calibration(force_reextract=False, progress_callback=None):
         "num_real": real_count,
         "num_fake": fake_count,
         "feature_names": FEATURE_NAMES,
+        "feature_importances": {n: float(v) for n, v in zip(
+            FEATURE_NAMES, model.named_steps["classifier"].feature_importances_)},
     }
     meta_path = MODEL_PATH.replace(".pkl", "_meta.json")
     with open(meta_path, "w") as f:
@@ -287,4 +344,4 @@ def run_calibration(force_reextract=False, progress_callback=None):
 
 if __name__ == "__main__":
     force = "--force" in sys.argv
-    run_calibration(force_reextract=force)
+    run_calibration(force_reextract=force, workers=max(1, min(6, (os.cpu_count() or 2) - 1)))

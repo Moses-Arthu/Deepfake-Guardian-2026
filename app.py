@@ -368,6 +368,12 @@ if ready_to_analyze:
                 "zcr_mean": "🎵 Zero Crossing Rate",
                 "mfcc_variance": "🎵 MFCC Variance",
                 "spectral_rolloff_std": "🎵 Spectral Rolloff Variance",
+                "frame_noise_sigma": "🌫️ Frame Sensor Noise",
+                "frame_noise_unevenness": "🌫️ Noise Unevenness",
+                "frame_noise_flicker": "🌫️ Noise Flicker Between Frames",
+                "frame_spectral_peak": "📡 Upsampling Artifacts (Spectrum)",
+                "frame_saturation_mean": "🎨 Colour Saturation",
+                "frame_saturation_std": "🎨 Saturation Variance",
             }
 
             for name, info in sorted_contrib[:10]:

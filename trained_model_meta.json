@@ -1,10 +1,10 @@
 {
-  "accuracy": 0.9090909090909091,
-  "precision": 0.875,
-  "recall": 1.0,
-  "f1_score": 0.9333333333333333,
-  "num_real": 4,
-  "num_fake": 7,
+  "accuracy": 0.77,
+  "precision": 0.7678571428571429,
+  "recall": 0.774,
+  "f1_score": 0.7709163346613546,
+  "num_real": 500,
+  "num_fake": 500,
   "feature_names": [
     "blinks_per_minute",
     "ear_mean",
@@ -20,9 +20,33 @@
     "dct_mid_freq_ratio",
     "optical_flow_mean",
     "optical_flow_std",
-    "spectral_centroid_std",
-    "zcr_mean",
-    "mfcc_variance",
-    "spectral_rolloff_std"
-  ]
+    "frame_noise_sigma",
+    "frame_noise_unevenness",
+    "frame_noise_flicker",
+    "frame_spectral_peak",
+    "frame_saturation_mean",
+    "frame_saturation_std"
+  ],
+  "feature_importances": {
+    "blinks_per_minute": 0.01560129206531116,
+    "ear_mean": 0.005984904146294806,
+    "ear_std": 0.0048051120015673455,
+    "ear_entropy": 0.01588486744788218,
+    "landmark_jitter": 0.0028555071952788393,
+    "face_consistency": 0.0030490932337965135,
+    "lip_distance_mean": 0.013699331292024199,
+    "lip_distance_std": 0.017350079747478264,
+    "lbp_uniformity_mean": 0.016262154190922872,
+    "lbp_uniformity_std": 0.006939243262127935,
+    "dct_high_freq_ratio": 0.02013716819101832,
+    "dct_mid_freq_ratio": 0.023942504200756352,
+    "optical_flow_mean": 0.07080722446481669,
+    "optical_flow_std": 0.2836288098167508,
+    "frame_noise_sigma": 0.06368848606724217,
+    "frame_noise_unevenness": 0.1390765774352614,
+    "frame_noise_flicker": 0.059374720167828764,
+    "frame_spectral_peak": 0.1193257372742048,
+    "frame_saturation_mean": 0.05612194642904521,
+    "frame_saturation_std": 0.06146524137039142
+  }
 }

@@ -27,6 +27,9 @@ def load_model():
         if os.path.exists(META_PATH):
             with open(META_PATH) as f:
                 meta = json.load(f)
+        if meta and meta.get("feature_names") and meta["feature_names"] != FEATURE_NAMES:
+            print("Saved model was trained on a different feature set; retrain it. Using heuristic fallback.")
+            return None, None
         return model, meta
     except Exception as e:
         print(f"Error loading model: {e}")

@@ -223,9 +223,17 @@ def extract_features(video_path, progress_callback=None):
     blink_frame_counter = 0
     prev_gray = None
     flow_magnitudes = []
+    frame_noise, frame_noise_cv, frame_peaks, frame_sat_mean, frame_sat_std = [], [], [], [], []
+    from image_engine import estimate_noise, spectral_peaks  # lazy: image_engine imports this module
 
     frame_idx = 0
     sample_interval = max(1, total_frames // 120)  # Sample ~120 frames for speed
+    frame_feature_interval = max(1, total_frames // 24)  # ~24 frames for whole-frame forensics
+    STD = 256  # motion and whole-frame features are measured on a standard 256x256 view,
+    #            so clip resolution can't masquerade as "more motion" or "less noise"
+    FLOW_HZ = 8.0  # motion is measured between frames 1/8 s apart regardless of the clip's
+    #                frame rate (otherwise 8 fps clips look 3x "faster" than 24 fps ones)
+    next_flow_t = 0.0
 
     while cap.isOpened():
         ret, frame = cap.read()
@@ -237,18 +245,36 @@ def extract_features(video_path, progress_callback=None):
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         h, w = gray.shape
+        side = min(h, w)
+        y0, x0 = (h - side) // 2, (w - side) // 2
+        std_gray = cv2.resize(gray[y0:y0 + side, x0:x0 + side], (STD, STD), interpolation=cv2.INTER_AREA)
 
-        # --- Optical Flow (every frame) ---
-        if prev_gray is not None and frame_idx % 3 == 0:
-            flow = cv2.calcOpticalFlowFarneback(
-                prev_gray, gray, None,
-                pyr_scale=0.5, levels=3, winsize=15,
-                iterations=3, poly_n=5, poly_sigma=1.2, flags=0
-            )
-            magnitude = np.sqrt(flow[..., 0]**2 + flow[..., 1]**2)
-            flow_magnitudes.append(float(np.mean(magnitude)))
+        # --- Optical Flow on a fixed 8 Hz time grid, on the standard view ---
+        t = frame_idx / fps
+        if t + 1e-6 >= next_flow_t:
+            if prev_gray is not None:
+                flow = cv2.calcOpticalFlowFarneback(
+                    prev_gray, std_gray, None,
+                    pyr_scale=0.5, levels=3, winsize=15,
+                    iterations=3, poly_n=5, poly_sigma=1.2, flags=0
+                )
+                magnitude = np.sqrt(flow[..., 0]**2 + flow[..., 1]**2)
+                flow_magnitudes.append(float(np.mean(magnitude)))
+            prev_gray = std_gray
+            next_flow_t += 1.0 / FLOW_HZ
 
-        prev_gray = gray.copy()
+        # --- Whole-frame forensics (works without a face) ---
+        if frame_idx % frame_feature_interval == 0:
+            sigma, cv_, _ = estimate_noise(std_gray)
+            peak, _ = spectral_peaks(std_gray, is_jpeg=True, fast=True)  # mask the codec's block grid
+            sat = cv2.cvtColor(
+                cv2.resize(frame[y0:y0 + side, x0:x0 + side], (STD, STD), interpolation=cv2.INTER_AREA),
+                cv2.COLOR_BGR2HSV)[..., 1]
+            frame_noise.append(sigma)
+            frame_noise_cv.append(cv_)
+            frame_peaks.append(peak)
+            frame_sat_mean.append(float(sat.mean()))
+            frame_sat_std.append(float(sat.std()))
 
         # Process detailed features on sampled frames
         if frame_idx % sample_interval != 0 and frame_idx > 0:
@@ -298,8 +324,9 @@ def extract_features(video_path, progress_callback=None):
                 blink_frame_counter = 0
 
             # --- Nose landmark for jitter ---
-            nose_x = fl[NOSE_TIP].x * w
-            nose_y = fl[NOSE_TIP].y * h
+            # In standard-view pixels (256 across the short side), so jitter doesn't scale with resolution
+            nose_x = fl[NOSE_TIP].x * w * STD / side
+            nose_y = fl[NOSE_TIP].y * h * STD / side
             nose_positions.append((nose_x, nose_y))
 
             # --- Lip distance (normalized) ---
@@ -414,6 +441,14 @@ def extract_features(video_path, progress_callback=None):
         "optical_flow_mean": flow_mean,
         "optical_flow_std": flow_std,
 
+        # Whole-frame forensics (standard 256x256 view, averaged over ~24 frames)
+        "frame_noise_sigma": float(np.mean(frame_noise)) if frame_noise else 0.0,
+        "frame_noise_unevenness": float(np.mean(frame_noise_cv)) if frame_noise_cv else 0.0,
+        "frame_noise_flicker": float(np.std(frame_noise)) if frame_noise else 0.0,
+        "frame_spectral_peak": float(np.mean(frame_peaks)) if frame_peaks else 0.0,
+        "frame_saturation_mean": float(np.mean(frame_sat_mean)) if frame_sat_mean else 0.0,
+        "frame_saturation_std": float(np.mean(frame_sat_std)) if frame_sat_std else 0.0,
+
         # Audio features
         "spectral_centroid_std": audio_feats["spectral_centroid_std"],
         "zcr_mean": audio_feats["zcr_mean"],
@@ -425,12 +460,18 @@ def extract_features(video_path, progress_callback=None):
         "duration_seconds": duration_seconds,
         "total_frames": frame_idx,
         "fps": fps,
+        "feature_version": FEATURE_VERSION,
     }
 
     return features
 
 
-# Ordered list of feature names used by the classifier
+# Ordered list of feature names used by the classifier.
+# Audio features are still extracted (and drive the lip-sync check) but are not fed to
+# the model: in public training sets real clips have sound and generated ones don't,
+# which would teach the model "silent = AI" instead of anything visual.
+FEATURE_VERSION = 2  # bump when feature computation changes, so cached features are re-extracted
+
 FEATURE_NAMES = [
     "blinks_per_minute",
     "ear_mean",
@@ -446,10 +487,12 @@ FEATURE_NAMES = [
     "dct_mid_freq_ratio",
     "optical_flow_mean",
     "optical_flow_std",
-    "spectral_centroid_std",
-    "zcr_mean",
-    "mfcc_variance",
-    "spectral_rolloff_std",
+    "frame_noise_sigma",
+    "frame_noise_unevenness",
+    "frame_noise_flicker",
+    "frame_spectral_peak",
+    "frame_saturation_mean",
+    "frame_saturation_std",
 ]
 
 
