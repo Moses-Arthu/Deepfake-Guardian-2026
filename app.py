@@ -278,7 +278,11 @@ if ready_to_analyze:
         def ml_cb(p):
             ml_bar.progress(p, text=f"Extracting forensic features — {int(p*100)}%")
 
-        ml_result = predict_video(temp_path, progress_callback=ml_cb)
+        try:
+            ml_result = predict_video(temp_path, progress_callback=ml_cb)
+        except Exception as e:
+            st.error(f"Analysis failed: {type(e).__name__}: {e}")
+            st.stop()
         ml_bar.progress(1.0, text="Feature extraction complete!")
 
         # ─── Step 2: Visual Analysis (for video overlay) ───
