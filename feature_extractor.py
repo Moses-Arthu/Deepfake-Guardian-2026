@@ -21,7 +21,7 @@ import librosa
 import os
 from scipy.fft import dct
 from scipy.stats import entropy as scipy_entropy
-from moviepy import VideoFileClip
+from audio_engine import extract_audio
 
 # MediaPipe Face Landmarker setup
 def _get_detector():
@@ -139,20 +139,9 @@ def extract_audio_features(video_path):
     - MFCC consistency (AI-generated speech has different MFCC patterns)
     """
     audio_path = "temp_feat_audio.wav"
-    try:
-        clip = VideoFileClip(video_path)
-        if clip.audio is None:
-            clip.close()
-            return {
-                "spectral_centroid_std": 0.0,
-                "zcr_mean": 0.0,
-                "mfcc_variance": 0.0,
-                "spectral_rolloff_std": 0.0,
-                "has_audio": False
-            }
-        clip.audio.write_audiofile(audio_path, logger=None)
-        clip.close()
-    except Exception:
+    if not extract_audio(video_path, audio_path):
+        if os.path.exists(audio_path):
+            os.remove(audio_path)
         return {
             "spectral_centroid_std": 0.0,
             "zcr_mean": 0.0,
