@@ -47,9 +47,10 @@ def process_video_vision(video_path, output_path="output_vision.mp4", progress_c
     blink_count = 0
     frame_counter = 0
     ear_values = []
+    left_ears, right_ears = [], []  # per frame, NaN when no face (for strict blink forensics)
     nose_positions = []
     jitter_values = []
-    
+
     frame_idx = 0
     while cap.isOpened():
         ret, frame = cap.read()
@@ -70,9 +71,12 @@ def process_video_vision(video_path, output_path="output_vision.mp4", progress_c
             # --- EAR ---
             left_pts = np.array([[fl[p].x * w, fl[p].y * h] for p in LEFT_EYE])
             right_pts = np.array([[fl[p].x * w, fl[p].y * h] for p in RIGHT_EYE])
-            ear = (calculate_ear(left_pts) + calculate_ear(right_pts)) / 2.0
+            ear_l, ear_r = calculate_ear(left_pts), calculate_ear(right_pts)
+            ear = (ear_l + ear_r) / 2.0
             ear_values.append(ear)
-            
+            left_ears.append(ear_l)
+            right_ears.append(ear_r)
+
             if ear < EAR_THRESHOLD:
                 frame_counter += 1
             else:
@@ -102,8 +106,10 @@ def process_video_vision(video_path, output_path="output_vision.mp4", progress_c
 
         else:
             ear_values.append(0.0)
+            left_ears.append(np.nan)
+            right_ears.append(np.nan)
             nose_positions.append(None)
-                
+
         out.write(frame)
         frame_idx += 1
 
@@ -115,12 +121,21 @@ def process_video_vision(video_path, output_path="output_vision.mp4", progress_c
     non_zero_ears = [e for e in ear_values if e > 0.05]
     ear_std = float(np.std(non_zero_ears)) if len(non_zero_ears) > 10 else 0.05
     
-    # Simple suspicion score for visual feedback (ML engine will override)
-    v_conf = 0.0
-    if bpm < 10 or bpm > 40: v_conf += 0.4
-    if ear_std < 0.015: v_conf += 0.4
+    # Strict per-blink forensics (duration, speed asymmetry, eye sync, completeness, rhythm, rate)
+    from blink_forensics import analyze_blinks
+    face_ratio = sum(1 for e in left_ears if not np.isnan(e)) / max(1, len(left_ears))
+    blink = analyze_blinks(left_ears, right_ears, fps, face_ratio=face_ratio)
+
+    if blink["judgeable"]:
+        v_conf = blink["suspicion"]
+    else:
+        # Fallback when blinks can't be judged (no face / too short): simple rate + variance check
+        v_conf = 0.0
+        if bpm < 10 or bpm > 40: v_conf += 0.4
+        if ear_std < 0.015: v_conf += 0.4
 
     return {
+        "blink_forensics": blink,
         "blinks_per_minute": bpm,
         "blink_count": blink_count,
         "ear_values": ear_values,

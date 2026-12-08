@@ -108,6 +108,15 @@ def generate_report(vision_results, audio_results, video_filename="unknown", out
     c.drawString(50, y_pos, f"Detected Blink Rate: {bpm:.2f} BPM")
     y_pos -= 15
     c.drawString(50, y_pos, f"Vision Engine Suspicion: {v_conf*100:.0f}%")
+    blink = vision_results.get("blink_forensics") or {}
+    if blink.get("judgeable") and blink.get("checks"):
+        failed = [ch["name"] for ch in blink["checks"] if ch["status"] == "fail"]
+        y_pos -= 15
+        c.drawString(50, y_pos, f"Strict blink forensics: {blink.get('blinks', 0)} blinks, "
+                                f"{len(failed)} failed check(s)" + (f": {', '.join(failed)}" if failed else ""))
+    if ml_result and ml_result.get("blink_note"):
+        y_pos -= 15
+        c.drawString(50, y_pos, ml_result["blink_note"][:110])
     
     # Plot Image
     generate_ear_plot(vision_results["ear_values"])

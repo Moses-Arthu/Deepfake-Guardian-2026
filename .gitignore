@@ -6,3 +6,4 @@ dataset/
 dataset_images/
 image_features_cache.json
 .streamlit/secrets.toml
+models/

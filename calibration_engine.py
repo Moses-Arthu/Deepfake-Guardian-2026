@@ -123,7 +123,21 @@ def cached_baseline_videos(videos):
 
 def _has_current_features(entry):
     feats = entry.get("features") or {}
-    return feats.get("feature_version") == FEATURE_VERSION and all(name in feats for name in FEATURE_NAMES)
+    return (feats.get("feature_version") == FEATURE_VERSION and all(name in feats for name in FEATURE_NAMES)
+            and feats.get("clip_embedding") is not None)
+
+
+def _needs_only_clip(entry):
+    """Version-2 entries already have every forensic feature; only the CLIP signature is new."""
+    feats = (entry or {}).get("features") or {}
+    return feats.get("feature_version") == 2 and all(name in feats for name in FEATURE_NAMES)
+
+
+def _add_clip(path):
+    """Worker: compute just the CLIP signature for a video (much faster than a full re-extract)."""
+    from feature_extractor import video_clip_embedding
+    emb = video_clip_embedding(path)
+    return (emb, None) if emb is not None else (None, "CLIP unavailable")
 
 
 def _extract_serializable(path):
@@ -161,18 +175,35 @@ def extract_dataset_features(videos, force_reextract=False, progress_callback=No
     print(f"  {len(videos) - len(todo)} cached, {len(todo)} to extract"
           + (f" using {workers} processes" if workers > 1 and todo else ""))
 
+    # Entries that only lack the CLIP signature get just that added
+    upgrade = {v["path"] for v, m in todo
+               if not force_reextract and (cache.get(_cache_key(v["path"])) or {}).get("mtime") == m
+               and _needs_only_clip(cache.get(_cache_key(v["path"])))}
+    if upgrade:
+        print(f"  ({len(upgrade)} of them only need the new CLIP signature)")
+
+    def job(path):
+        return (_add_clip, path) if path in upgrade else (_extract_serializable, path)
+
     def store(video, mtime, result):
-        features, error = result
+        value, error = result
         if error:
             print(f"  Skipping {video['name']}: {error}")
             return
-        cache[_cache_key(video["path"])] = {"features": features, "mtime": mtime}
+        key = _cache_key(video["path"])
+        if video["path"] in upgrade:
+            feats = dict(cache[key]["features"])
+            feats["clip_embedding"] = value
+            feats["feature_version"] = FEATURE_VERSION
+            cache[key] = {"features": feats, "mtime": mtime}
+        else:
+            cache[key] = {"features": value, "mtime": mtime}
 
     done = len(videos) - len(todo)
     if workers > 1 and todo:
         from concurrent.futures import ProcessPoolExecutor, as_completed
         with ProcessPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(_extract_serializable, v["path"]): (v, m) for v, m in todo}
+            futures = {pool.submit(*job(v["path"])): (v, m) for v, m in todo}
             for n, fut in enumerate(as_completed(futures), 1):
                 video, mtime = futures[fut]
                 store(video, mtime, fut.result())
@@ -186,7 +217,8 @@ def extract_dataset_features(videos, force_reextract=False, progress_callback=No
             if progress_callback:
                 progress_callback((done + n - 1) / len(videos), video["name"])
             print(f"  [{n}/{len(todo)}] Extracting features from: {video['name']} ({video['class']})")
-            store(video, mtime, _extract_serializable(video["path"]))
+            fn, arg = job(video["path"])
+            store(video, mtime, fn(arg))
             save_cached_features(cache)
     save_cached_features(cache)
 
@@ -204,24 +236,32 @@ def extract_dataset_features(videos, force_reextract=False, progress_callback=No
 
 def train_model(X, y):
     """
-    Train an ensemble classifier pipeline.
-    Uses StandardScaler + GradientBoosting for best accuracy on small datasets.
+    Train the classifier: StandardScaler + regularized logistic regression over the
+    named forensic features and the 512-d CLIP signature. Logistic regression handles
+    this many dimensions well and gives well-calibrated probabilities (confidence).
     """
+    from sklearn.linear_model import LogisticRegression
     pipeline = Pipeline([
         ('scaler', StandardScaler()),
-        ('classifier', GradientBoostingClassifier(
-            n_estimators=200,
-            max_depth=3,
-            learning_rate=0.1,
-            min_samples_split=2,
-            min_samples_leaf=1,
-            subsample=0.8,
-            random_state=42
-        ))
+        ('classifier', LogisticRegression(C=0.1, max_iter=5000, class_weight="balanced"))
     ])
 
     pipeline.fit(X, y)
     return pipeline
+
+
+def model_importances(model):
+    """Share of the model's weight on each named feature, with the 512 CLIP dimensions
+    grouped as 'clip_visual_signature'. Works for tree models and logistic regression."""
+    clf = model.named_steps["classifier"]
+    raw = getattr(clf, "feature_importances_", None)
+    if raw is None:
+        raw = np.abs(clf.coef_[0])
+    raw = np.asarray(raw, dtype=float)
+    named = dict(zip(FEATURE_NAMES, raw[:len(FEATURE_NAMES)]))
+    named["clip_visual_signature"] = float(raw[len(FEATURE_NAMES):].sum())
+    total = sum(named.values()) or 1.0
+    return {k: float(v / total) for k, v in named.items()}
 
 
 def evaluate_model(pipeline, X, y):
@@ -330,8 +370,7 @@ def run_calibration(force_reextract=False, progress_callback=None, workers=1):
         "num_real": real_count,
         "num_fake": fake_count,
         "feature_names": FEATURE_NAMES,
-        "feature_importances": {n: float(v) for n, v in zip(
-            FEATURE_NAMES, model.named_steps["classifier"].feature_importances_)},
+        "feature_importances": model_importances(model),
     }
     meta_path = MODEL_PATH.replace(".pkl", "_meta.json")
     with open(meta_path, "w") as f:

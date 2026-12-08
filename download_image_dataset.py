@@ -6,9 +6,10 @@ public Hugging Face datasets into dataset_images/real and dataset_images/fake,
 ready for image_calibration.py. Images are fetched one by one through the
 Hugging Face dataset viewer API, so you never download multi-GB archives.
 
-Sources (both openly licensed):
+Sources (openly licensed):
   - Parveshiiii/AI-vs-Real        (MIT)        ~14k photos, label 0 = AI, 1 = real
   - Zitacron/real-vs-ai-corpus    (CC-BY-4.0)  12M images from many generators
+  - RajuFace/140k-Real-and-Fake-Faces (CC BY-NC-SA, FFHQ) real portraits vs StyleGAN faces
 
 Usage:
     python download_image_dataset.py --per-class 1000
@@ -39,6 +40,9 @@ SOURCES = {
     "parveshiiii": ("Parveshiiii/AI-vs-Real", lambda r: {0: 1, 1: 0}.get(r.get("binary_label"))),
     "zitacron": ("Zitacron/real-vs-ai-corpus",
                  lambda r: {"real": 0, "ai": 1}.get(str(r.get("label_text", "")).lower())),
+    # 140k Real and Fake Faces: real FFHQ portraits vs StyleGAN faces (CC BY-NC-SA via FFHQ).
+    # Teaches the model that portraits on both sides exist, so "polished portrait" alone isn't "AI".
+    "faces": ("RajuFace/140k-Real-and-Fake-Faces", lambda r: {0: 0, 1: 1}.get(r.get("label"))),
 }
 
 

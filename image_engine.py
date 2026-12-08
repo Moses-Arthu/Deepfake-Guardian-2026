@@ -323,8 +323,25 @@ def _model_pixel_features(rgb):
     }
 
 
+CLIP_DIM = 512  # the image model learns from the 512-d CLIP visual signature
+
+
 def image_features_to_vector(features):
-    return np.array([float(features.get(name, 0.0)) for name in MODEL_FEATURE_NAMES])
+    """Model input: the CLIP visual signature (computed on the standard-JPEG copy).
+    In a test across two independent datasets it generalized at ~74% vs ~55% for the
+    hand-made pixel features, which remain in the verdict through the forensic checks."""
+    emb = features.get("clip_embedding")
+    return np.array(emb if emb is not None else [0.0] * CLIP_DIM, dtype=float)
+
+
+def image_clip_embedding(rgb):
+    """CLIP signature of an RGB image via the same standard-JPEG copy used in training."""
+    try:
+        from clip_features import embed_rgb
+        return [round(float(v), 5) for v in embed_rgb(_as_standard_jpeg(rgb))]
+    except Exception as e:
+        print(f"[image_engine] CLIP embedding unavailable: {e}")
+        return None
 
 
 def extract_image_features(image_path):
@@ -475,16 +492,20 @@ def analyze_image(image_path, progress_callback=None, use_model=True):
         "is_jpeg": 1.0 if is_jpeg else 0.0,
         "size_multiple_of_64": 1.0 if (width % 64 == 0 and height % 64 == 0) else 0.0,
         "common_ai_size": 1.0 if (width, height) in common_ai_sizes else 0.0,
+        "clip_embedding": image_clip_embedding(rgb),
     }
 
     model, model_meta = load_image_model() if use_model else (None, None)
     model_warning = None
     if model is not None:
-        expected = getattr(model, "n_features_in_", len(MODEL_FEATURE_NAMES))
-        if expected != len(MODEL_FEATURE_NAMES):
+        expected = getattr(model, "n_features_in_", CLIP_DIM)
+        if expected != CLIP_DIM:
             model_warning = (f"The trained image model expects {expected} features but this code produces "
-                             f"{len(MODEL_FEATURE_NAMES)}. Restart/reboot the app or retrain the image model. "
+                             f"{CLIP_DIM}. Restart/reboot the app or retrain the image model. "
                              f"Using the forensic checks only for now.")
+        elif features["clip_embedding"] is None:
+            model_warning = "The CLIP vision model couldn't be loaded, so only the forensic checks were used."
+        if model_warning:
             print(model_warning)
             model, model_meta = None, None
 
@@ -498,22 +519,29 @@ def analyze_image(image_path, progress_callback=None, use_model=True):
         method = "provenance_metadata"
     else:
         if model is not None:
-            # Blend: the trained model (~80% accurate) shouldn't overrule strong forensic evidence on its own
+            # Blend: the CLIP model leads (80%); the forensic checks temper it (20%)
             model_prob = float(model.predict_proba(image_features_to_vector(features).reshape(1, -1))[0][1])
-            fake_prob = 0.5 * model_prob + 0.5 * heuristic_prob
+            fake_prob = 0.8 * model_prob + 0.2 * heuristic_prob
             method = "ml_model"
             model_accuracy = (model_meta or {}).get("accuracy", 0.0)
         else:
             fake_prob = heuristic_prob
             method = "forensic_heuristic"
+        # Complete camera capture data (make, model and exposure settings) is evidence of a real
+        # photo — generators don't write it — so discount the AI probability. Not a guarantee:
+        # EXIF can be forged, hence a discount rather than an override.
+        if len(camera_fields) >= 4 and {"Make", "Model"} <= set(camera_fields):
+            fake_prob *= 0.6
         # Strong periodic upsampling peaks are a specific tell on their own (unless a camera vouches for it)
         if peak_score > 2.0 and len(camera_fields) < 3:
             fake_prob = max(fake_prob, 0.6)
 
-    # Without metadata the evidence is probabilistic, so leave a middle band
+    # Leave a middle band for genuinely uncertain cases: narrow (45–55%) with the trained
+    # CLIP model, wider (40–55%) when only the forensic checks are available
+    low = 0.45 if method == "ml_model" else 0.40
     if fake_prob >= 0.55:
         prediction, confidence = "SYNTHETIC", fake_prob
-    elif fake_prob <= 0.40:
+    elif fake_prob <= low:
         prediction, confidence = "AUTHENTIC", 1 - fake_prob
     else:
         prediction, confidence = "INCONCLUSIVE", max(fake_prob, 1 - fake_prob)

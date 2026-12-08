@@ -38,19 +38,30 @@ def load_model():
 
 def get_feature_contributions(model, feature_vector):
     """
-    Get per-feature contribution to the prediction.
-    Uses feature importances from the trained model.
+    Per-feature contribution to this prediction. For logistic regression it is the
+    size of each feature's push on this video (|weight x standardized value|); the 512
+    CLIP dimensions are grouped into one 'clip_visual_signature' entry.
+    Tree models fall back to their global feature importances.
     """
     try:
-        # Get feature importances from the classifier in the pipeline
         classifier = model.named_steps['classifier']
-        importances = classifier.feature_importances_
+        n = len(FEATURE_NAMES)
+        if hasattr(classifier, "coef_"):
+            z = model.named_steps['scaler'].transform(feature_vector.reshape(1, -1))[0]
+            push = classifier.coef_[0] * z
+            raw = list(np.abs(push[:n])) + [float(np.abs(push[n:].sum()))]
+            values = list(feature_vector[:n]) + [float(push[n:].sum())]
+        else:
+            imp = classifier.feature_importances_
+            raw = list(imp[:n]) + [float(np.sum(imp[n:]))]
+            values = list(feature_vector[:n]) + [0.0]
+        total = float(np.sum(raw)) or 1.0
 
         contributions = {}
-        for i, name in enumerate(FEATURE_NAMES):
+        for name, r, v in zip(FEATURE_NAMES + ["clip_visual_signature"], raw, values):
             contributions[name] = {
-                "importance": float(importances[i]),
-                "value": float(feature_vector[i]),
+                "importance": float(r) / total,
+                "value": float(v),
                 "rank": 0  # filled below
             }
 
@@ -166,6 +177,32 @@ def heuristic_prediction(features):
         "method": "heuristic_fallback",
         "contributions": {}
     }
+
+
+def apply_blink_evidence(result, blink):
+    """
+    Strict blink forensics as an override: a model can be fooled by a well-rendered
+    face, but broken blink physiology is hard evidence. Only *failed* checks count
+    (warnings never do), and only when the clip shows a face long enough to judge.
+      - 2+ failed blink checks  -> synthetic probability at least 85%
+      - 1 failed check and overall blink suspicion >= 50%  -> at least 65%
+    Returns the (possibly updated) result with a 'blink_note' explaining any change.
+    """
+    if not blink or not blink.get("judgeable"):
+        return result
+    fails = int(blink.get("fails", 0))
+    floor = 0.85 if fails >= 2 else 0.65 if (fails == 1 and blink.get("suspicion", 0) >= 0.5) else None
+    if floor is None or result["fake_probability"] >= floor:
+        return result
+    failed = [c["name"] for c in blink.get("checks", []) if c["status"] == "fail"]
+    result = dict(result)
+    result["fake_probability"] = floor
+    result["real_probability"] = 1 - floor
+    result["prediction"] = "SYNTHETIC"
+    result["confidence"] = floor
+    result["blink_note"] = ("Blink forensics raised the synthetic probability to "
+                            f"{floor*100:.0f}% (failed: {', '.join(failed)}).")
+    return result
 
 
 def predict_video(video_path, progress_callback=None):

@@ -462,15 +462,28 @@ def extract_features(video_path, progress_callback=None):
         "fps": fps,
         "feature_version": FEATURE_VERSION,
     }
+    features["clip_embedding"] = video_clip_embedding(video_path)
 
     return features
+
+
+def video_clip_embedding(video_path):
+    """512-d CLIP visual signature (mean over 6 frames), rounded to keep caches compact.
+    Returns None if the CLIP model can't be loaded (the model then falls back)."""
+    try:
+        from clip_features import embed_video_frames
+        return [round(float(v), 5) for v in embed_video_frames(video_path)]
+    except Exception as e:
+        print(f"[feature_extractor] CLIP embedding unavailable: {e}")
+        return None
 
 
 # Ordered list of feature names used by the classifier.
 # Audio features are still extracted (and drive the lip-sync check) but are not fed to
 # the model: in public training sets real clips have sound and generated ones don't,
 # which would teach the model "silent = AI" instead of anything visual.
-FEATURE_VERSION = 2  # bump when feature computation changes, so cached features are re-extracted
+FEATURE_VERSION = 3  # bump when feature computation changes, so cached features are re-extracted
+CLIP_DIM = 512       # the model input is FEATURE_NAMES followed by the 512-d CLIP signature
 
 FEATURE_NAMES = [
     "blinks_per_minute",
@@ -497,5 +510,8 @@ FEATURE_NAMES = [
 
 
 def features_to_vector(features_dict):
-    """Convert feature dict to a numpy array for the classifier."""
-    return np.array([features_dict.get(name, 0.0) for name in FEATURE_NAMES])
+    """Model input: the named forensic features followed by the 512-d CLIP signature
+    (zeros if the signature is missing)."""
+    named = [float(features_dict.get(name, 0.0)) for name in FEATURE_NAMES]
+    clip = features_dict.get("clip_embedding") or [0.0] * CLIP_DIM
+    return np.array(named + list(clip), dtype=float)

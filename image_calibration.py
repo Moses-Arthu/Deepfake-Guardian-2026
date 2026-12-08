@@ -21,7 +21,7 @@ from sklearn.metrics import accuracy_score, precision_score, recall_score, f1_sc
 from sklearn.pipeline import Pipeline
 
 from image_engine import (extract_image_features, image_features_to_vector,
-                          MODEL_FEATURE_NAMES, IMAGE_MODEL_PATH, IMAGE_META_PATH)
+                          IMAGE_MODEL_PATH, IMAGE_META_PATH)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 IMAGE_DATASET_DIR = os.path.join(BASE_DIR, "dataset_images")
@@ -65,19 +65,30 @@ def _safe_extract(path):
         return None, f"{type(e).__name__}: {e}"
 
 
-def _extract_missing(todo, workers, progress_callback, total, done_before):
-    """Extract features for (key, img, mtime) items, in parallel when workers > 1."""
+def _safe_clip(path):
+    """Worker: just the CLIP signature for one image (for entries cached before CLIP)."""
+    try:
+        from PIL import Image
+        from image_engine import image_clip_embedding
+        emb = image_clip_embedding(np.asarray(Image.open(path).convert("RGB")))
+        return (emb, None) if emb is not None else (None, "CLIP unavailable")
+    except Exception as e:
+        return None, f"{type(e).__name__}: {e}"
+
+
+def _extract_missing(todo, workers, progress_callback, total, done_before, fn=_safe_extract):
+    """Run fn on (key, img, mtime) items, in parallel when workers > 1."""
     results = {}
     if workers <= 1:
         for n, (key, img, mtime) in enumerate(todo):
             if progress_callback:
                 progress_callback((done_before + n) / total, img["name"])
-            results[key] = (_safe_extract(img["path"]), mtime, img)
+            results[key] = (fn(img["path"]), mtime, img)
         return results
 
     from concurrent.futures import ProcessPoolExecutor, as_completed
     with ProcessPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(_safe_extract, img["path"]): (key, img, mtime) for key, img, mtime in todo}
+        futures = {pool.submit(fn, img["path"]): (key, img, mtime) for key, img, mtime in todo}
         for n, fut in enumerate(as_completed(futures), 1):
             key, img, mtime = futures[fut]
             results[key] = (fut.result(), mtime, img)
@@ -114,8 +125,20 @@ def run_image_calibration(force_reextract=False, progress_callback=None, workers
         mtime = str(os.path.getmtime(img["path"]))
         if not (key in cache and cache[key].get("mtime") == mtime):
             todo.append((key, img, mtime))
+    # Cached entries from before CLIP only need the signature added (fast)
+    clip_only = [(key, img, cache[key]["mtime"]) for img in images
+                 for key in [os.path.relpath(img["path"], BASE_DIR)]
+                 if key in cache and cache[key].get("mtime") == str(os.path.getmtime(img["path"]))
+                 and cache[key]["features"].get("clip_embedding") is None]
     print(f"  {len(images) - len(todo)} cached, {len(todo)} to extract"
-          + (f" using {workers} processes" if workers > 1 and todo else ""))
+          + (f", {len(clip_only)} need only the CLIP signature" if clip_only else "")
+          + (f" using {workers} processes" if workers > 1 and (todo or clip_only) else ""))
+    if clip_only:
+        for key, ((emb, error), mtime, img) in _extract_missing(
+                clip_only, workers, progress_callback, len(images), 0, fn=_safe_clip).items():
+            if error is None:
+                cache[key]["features"]["clip_embedding"] = emb
+        _save_cache(cache)
 
     for key, ((features, error), mtime, img) in _extract_missing(
             todo, workers, progress_callback, len(images), len(images) - len(todo)).items():
@@ -139,11 +162,12 @@ def run_image_calibration(force_reextract=False, progress_callback=None, workers
         print("ERROR: Not enough readable images in each class.")
         return None
 
+    # Logistic regression on the CLIP signature: best accuracy in testing (97% in-dataset,
+    # ~74% on a dataset never seen in training) and well-calibrated confidence
+    from sklearn.linear_model import LogisticRegression
     pipeline = Pipeline([
         ("scaler", StandardScaler()),
-        ("classifier", RandomForestClassifier(
-            n_estimators=300, min_samples_leaf=1, class_weight="balanced", random_state=42
-        )),
+        ("classifier", LogisticRegression(C=0.1, max_iter=5000, class_weight="balanced")),
     ])
 
     folds = min(5, real_count, fake_count)
@@ -163,10 +187,8 @@ def run_image_calibration(force_reextract=False, progress_callback=None, workers
 
     pipeline.fit(X, y)  # final model on all data
     joblib.dump(pipeline, IMAGE_MODEL_PATH)
-    importances = pipeline.named_steps["classifier"].feature_importances_
     meta = {k: metrics[k] for k in ("accuracy", "precision", "recall", "f1_score", "num_real", "num_fake", "cv_folds")}
-    meta["feature_names"] = MODEL_FEATURE_NAMES
-    meta["feature_importances"] = {n: float(v) for n, v in zip(MODEL_FEATURE_NAMES, importances)}
+    meta["model_input"] = "clip_visual_signature (512-d CLIP ViT-B/32 embedding of a standard-JPEG copy)"
     with open(IMAGE_META_PATH, "w") as f:
         json.dump(meta, f, indent=2)
 

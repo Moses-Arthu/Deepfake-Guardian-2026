@@ -9,8 +9,8 @@ sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 from vision_engine import process_video_vision
 from audio_engine import process_video_audio_sync
 from report_generator import generate_report
-from classifier import predict_video, load_model
-from feature_extractor import FEATURE_NAMES
+from classifier import predict_video, load_model, apply_blink_evidence
+from feature_extractor import FEATURE_NAMES, CLIP_DIM
 from image_engine import analyze_image, load_image_model
 import yt_dlp
 
@@ -95,17 +95,29 @@ st.markdown("Upload a video or image to analyze using **ML-powered multi-signal 
 with st.sidebar:
     st.markdown("## ⚙️ Model Control")
 
+    # Load the CLIP vision model once per server (first run on a new server downloads ~350 MB)
+    @st.cache_resource(show_spinner="Loading the CLIP vision model (first start downloads ~350 MB)…")
+    def _warm_clip():
+        from clip_features import _get_net
+        _get_net()
+        return True
+    try:
+        _warm_clip()
+    except Exception as e:
+        st.warning(f"CLIP vision model unavailable ({e}); trained models will fall back to forensic rules.")
+
+    expected_video_dim = len(FEATURE_NAMES) + CLIP_DIM
     model, meta = load_model()
-    if model is not None and getattr(model, "n_features_in_", len(FEATURE_NAMES)) != len(FEATURE_NAMES):
+    if model is not None and getattr(model, "n_features_in_", expected_video_dim) != expected_video_dim:
         st.error(f"⚠️ Video model expects {model.n_features_in_} features, but this app version produces "
-                 f"{len(FEATURE_NAMES)}. Reboot the app so it loads the latest code (or retrain in Admin). "
+                 f"{expected_video_dim}. Reboot the app so it loads the latest code (or retrain in Admin). "
                  f"Video analysis will use the built-in forensic rules until then.")
         model, meta = None, None
     elif model is not None and meta is not None:
         accuracy = meta.get("accuracy", 0)
         color = "🟢" if accuracy >= 0.9 else "🟡" if accuracy >= 0.7 else "🔴"
-        st.success(f"{color} Model Loaded")
-        st.metric("Training Accuracy", f"{accuracy*100:.1f}%")
+        st.success(f"{color} Video Model Loaded")
+        st.metric("Validation Accuracy", f"{accuracy*100:.1f}%")
         st.caption(f"Trained on {meta.get('num_real', '?')} real + {meta.get('num_fake', '?')} fake videos")
         st.caption(f"F1 Score: {meta.get('f1_score', 0)*100:.1f}%")
     if model is None:
@@ -214,7 +226,7 @@ with tab3:
                 st.caption(f"Trained model: {img_result['model_probability']*100:.0f}% synthetic "
                            f"(validation accuracy {img_result['model_accuracy']*100:.1f}%) · "
                            f"Forensic checks: {img_result['heuristic_probability']*100:.0f}% synthetic · "
-                           f"final score averages both (strong spectrum artifacts can raise it).")
+                           f"final score = 80% model + 20% forensic checks (camera EXIF lowers it; strong spectrum artifacts raise it).")
 
             p_col1, p_col2 = st.columns(2)
             with p_col1:
@@ -293,6 +305,8 @@ if ready_to_analyze:
 
         vision_results = process_video_vision(temp_path, "output_vision.mp4", vision_cb)
         vision_bar.progress(1.0, text="Vision overlay complete!")
+        # Strict blink forensics can override the model when blink physiology clearly fails
+        ml_result = apply_blink_evidence(ml_result, vision_results.get("blink_forensics"))
 
         # ─── Step 3: Audio-Visual Sync (for video overlay) ───
         audio_bar = st.progress(0, text="Generating Lip-Sync overlay video — 0%")
@@ -346,6 +360,8 @@ if ready_to_analyze:
         else:
             st.error("# 🚨 SYNTHETIC MEDIA DETECTED 🚨")
             st.caption(f"The ML model ({method}) classifies this media as AI-generated with {confidence*100:.1f}% confidence.")
+        if ml_result.get("blink_note"):
+            st.warning("👁️ " + ml_result["blink_note"])
 
         st.markdown("---")
 
@@ -383,6 +399,7 @@ if ready_to_analyze:
                 "frame_spectral_peak": "📡 Upsampling Artifacts (Spectrum)",
                 "frame_saturation_mean": "🎨 Colour Saturation",
                 "frame_saturation_std": "🎨 Saturation Variance",
+                "clip_visual_signature": "🧠 Deep Visual Signature (CLIP)",
             }
 
             for name, info in sorted_contrib[:10]:
@@ -402,20 +419,25 @@ if ready_to_analyze:
         col1, col2 = st.columns(2)
 
         with col1:
-            st.markdown("#### 👁️ Biological Blink Rate")
-            bpm = vision_results["blinks_per_minute"]
+            st.markdown("#### 👁️ Strict Blink Forensics")
             v_conf = vision_results["confidence_score"]
-            ear_std = vision_results.get("ear_std_dev", 0)
+            blink = vision_results.get("blink_forensics") or {}
 
-            if v_conf < 0.3:
-                st.success(f"**Blinks per minute:** {bpm:.1f} (Normal)")
-            elif v_conf < 0.6:
-                st.warning(f"**Blinks per minute:** {bpm:.1f} (Borderline)")
+            if blink.get("judgeable"):
+                fails = blink.get("fails", 0)
+                summary = (f"**{blink.get('blinks', 0)} blinks** analysed · "
+                           f"{sum(c['status']=='pass' for c in blink['checks'])} passed, "
+                           f"{sum(c['status']=='warn' for c in blink['checks'])} warnings, {fails} failed")
+                (st.success if fails == 0 and v_conf < 0.3 else st.warning if fails == 0 else st.error)(summary)
+                icons = {"pass": "🟢", "warn": "🟡", "fail": "🔴"}
+                for c in blink["checks"]:
+                    st.markdown(f"{icons[c['status']]} **{c['name']}** — `{c['value']}`  \n"
+                                f"<small>{c['detail']}</small>", unsafe_allow_html=True)
             else:
-                st.error(f"**Blinks per minute:** {bpm:.1f} (Anomalous)")
+                st.info(f"Blink forensics not applicable: {blink.get('reason', 'no face found')}")
+                st.caption(f"Blinks per minute (simple count): {vision_results['blinks_per_minute']:.1f}")
 
             st.metric("Vision Suspicion Score", f"{v_conf*100:.0f}%")
-            st.caption(f"EAR Variance: {ear_std:.4f}")
             st.video("output_vision.mp4")
 
         with col2:
