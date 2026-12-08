@@ -96,15 +96,20 @@ with st.sidebar:
     st.markdown("## ⚙️ Model Control")
 
     model, meta = load_model()
-    if model is not None and meta is not None:
+    if model is not None and getattr(model, "n_features_in_", len(FEATURE_NAMES)) != len(FEATURE_NAMES):
+        st.error(f"⚠️ Video model expects {model.n_features_in_} features, but this app version produces "
+                 f"{len(FEATURE_NAMES)}. Reboot the app so it loads the latest code (or retrain in Admin). "
+                 f"Video analysis will use the built-in forensic rules until then.")
+        model, meta = None, None
+    elif model is not None and meta is not None:
         accuracy = meta.get("accuracy", 0)
         color = "🟢" if accuracy >= 0.9 else "🟡" if accuracy >= 0.7 else "🔴"
         st.success(f"{color} Model Loaded")
         st.metric("Training Accuracy", f"{accuracy*100:.1f}%")
         st.caption(f"Trained on {meta.get('num_real', '?')} real + {meta.get('num_fake', '?')} fake videos")
         st.caption(f"F1 Score: {meta.get('f1_score', 0)*100:.1f}%")
-    else:
-        st.warning("⚠️ No trained model found. Using heuristic fallback.")
+    if model is None:
+        st.warning("⚠️ No usable trained video model. Using heuristic fallback.")
         st.caption("An admin can train one from the Admin panel.")
 
     img_model, img_meta = load_image_model()
@@ -190,6 +195,8 @@ with tab3:
 
             img_result = analyze_image(image_path, progress_callback=img_cb)
             img_bar.progress(1.0, text="Image analysis complete!")
+            if img_result.get("warning"):
+                st.warning(img_result["warning"])
 
             st.markdown("---")
             st.markdown("## 🔎 Image Analysis Results")
@@ -276,6 +283,8 @@ if ready_to_analyze:
             st.error(f"Analysis failed: {type(e).__name__}: {e}")
             st.stop()
         ml_bar.progress(1.0, text="Feature extraction complete!")
+        if ml_result.get("warning"):
+            st.warning(ml_result["warning"])
 
         # ─── Step 2: Visual Analysis (for video overlay) ───
         vision_bar = st.progress(0, text="Generating EAR overlay video — 0%")

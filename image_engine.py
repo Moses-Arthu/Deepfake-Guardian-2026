@@ -478,6 +478,15 @@ def analyze_image(image_path, progress_callback=None, use_model=True):
     }
 
     model, model_meta = load_image_model() if use_model else (None, None)
+    model_warning = None
+    if model is not None:
+        expected = getattr(model, "n_features_in_", len(MODEL_FEATURE_NAMES))
+        if expected != len(MODEL_FEATURE_NAMES):
+            model_warning = (f"The trained image model expects {expected} features but this code produces "
+                             f"{len(MODEL_FEATURE_NAMES)}. Restart/reboot the app or retrain the image model. "
+                             f"Using the forensic checks only for now.")
+            print(model_warning)
+            model, model_meta = None, None
 
     # --- Verdict ---
     model_accuracy = 0.0
@@ -507,7 +516,7 @@ def analyze_image(image_path, progress_callback=None, use_model=True):
     elif fake_prob <= 0.40:
         prediction, confidence = "AUTHENTIC", 1 - fake_prob
     else:
-        prediction, confidence = "INCONCLUSIVE", 1 - abs(fake_prob - 0.5) * 2
+        prediction, confidence = "INCONCLUSIVE", max(fake_prob, 1 - fake_prob)
 
     # Face box overlay for display
     overlay = rgb.copy()
@@ -524,6 +533,7 @@ def analyze_image(image_path, progress_callback=None, use_model=True):
         "method": method,
         "model_accuracy": float(model_accuracy),
         "model_probability": model_prob,
+        "warning": model_warning,
         "heuristic_probability": float(heuristic_prob),
         "signals": signals,
         "features": features,

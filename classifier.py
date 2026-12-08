@@ -187,6 +187,18 @@ def predict_video(video_path, progress_callback=None):
     # Try ML model first
     model, meta = load_model()
 
+    # Guard: the saved model must expect exactly as many features as this code produces.
+    # (E.g. after an update, a server still running old code in memory with a new model file.)
+    warning = None
+    if model is not None:
+        expected = getattr(model, "n_features_in_", len(feature_vector))
+        if expected != len(feature_vector):
+            warning = (f"The trained video model expects {expected} features but this code produced "
+                       f"{len(feature_vector)}. The app and model are out of sync — restart/reboot the app "
+                       f"(or retrain from the Admin panel). Using the built-in forensic rules for now.")
+            print(warning)
+            model = None
+
     if model is not None:
         # ML prediction
         prediction_label = model.predict(feature_vector.reshape(1, -1))[0]
@@ -225,6 +237,8 @@ def predict_video(video_path, progress_callback=None):
             "model_accuracy": 0,
         }
 
+    if warning:
+        result["warning"] = warning
     return result
 
 
